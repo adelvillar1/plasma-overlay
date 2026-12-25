@@ -1,0 +1,7 @@
+Package {
+    name: "overlay"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "geom", source: .Path { path: "../geom" } }
+    ]
+}

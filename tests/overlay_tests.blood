@@ -1,0 +1,295 @@
+/// Contract, fixture-table, and hand-checked property tests for overlay.
+namespace overlay
+
+priv fn parse_u64(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+priv fn parse_i32(s: str) -> i32 {
+    std.num.parse_i32(s) ?? 0
+}
+
+priv fn parse_f64(s: str) -> f64 {
+    std.num.parse_f64(s) ?? 0.0
+}
+
+priv fn same_ids(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_ids(s: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if s.is_empty() { return out }
+    let parts = s.split(",")
+    for part in parts {
+        out.push(parse_u64(part))
+    }
+    out
+}
+
+priv fn parse_items(s: str) -> Vec<RectItem> {
+    let out = Vec.new<RectItem>()
+    if s.is_empty() { return out }
+    let chunks = s.split(";")
+    for chunk in chunks {
+        let f = chunk.split(",")
+        let id = parse_u64(f[0])
+        let prio = parse_i32(f[1])
+        let x = parse_f64(f[2])
+        let y = parse_f64(f[3])
+        let w = parse_f64(f[4])
+        let h = parse_f64(f[5])
+        out.push(RectItem.new(id, geom.Rect.new(x, y, w, h), prio))
+    }
+    out
+}
+
+priv fn parse_rects(s: str) -> Vec<geom.Rect> {
+    let out = Vec.new<geom.Rect>()
+    if s.is_empty() { return out }
+    let chunks = s.split(";")
+    for chunk in chunks {
+        let f = chunk.split(",")
+        let x = parse_f64(f[0])
+        let y = parse_f64(f[1])
+        let w = parse_f64(f[2])
+        let h = parse_f64(f[3])
+        out.push(geom.Rect.new(x, y, w, h))
+    }
+    out
+}
+
+priv fn parse_points(s: str) -> Vec<PointItem> {
+    let out = Vec.new<PointItem>()
+    if s.is_empty() { return out }
+    let chunks = s.split(";")
+    for chunk in chunks {
+        let f = chunk.split(",")
+        let id = parse_u64(f[0])
+        let prio = parse_i32(f[1])
+        let x = parse_f64(f[2])
+        let y = parse_f64(f[3])
+        let r = parse_f64(f[4])
+        out.push(PointItem.new(id, x, y, r, prio))
+    }
+    out
+}
+
+test "declutter matches skiesabove fixture table" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("tests/fixtures/declutter.tsv")?
+        let lines = text.lines()
+        let rows: u64 = 0
+        for line in lines {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let f = line.split("|")
+            let pad = parse_f64(f[1])
+            let items = parse_items(f[2])
+            let obstacles = parse_rects(f[3])
+            let want = parse_ids(f[4])
+            let got = declutter(items.view_of(), obstacles.view_of(), pad)
+            assert same_ids(got.view_of(), want.view_of())
+            rows += 1
+        }
+        assert rows == 60
+    }
+}
+
+test "pick_point matches skiesabove fixture table" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("tests/fixtures/pick_point.tsv")?
+        let lines = text.lines()
+        let rows: u64 = 0
+        for line in lines {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let f = line.split("|")
+            let x = parse_f64(f[1])
+            let y = parse_f64(f[2])
+            let points = parse_points(f[3])
+            let got = pick_point(points.view_of(), x, y)
+            if f[4] == "none" {
+                assert got.is_none()
+            } else {
+                let want = parse_u64(f[4])
+                if got is .Some(id) {
+                    assert id == want
+                } else {
+                    assert false
+                }
+            }
+            rows += 1
+        }
+        assert rows == 62
+    }
+}
+
+test "is_click matches skiesabove fixture table" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("tests/fixtures/is_click.tsv")?
+        let lines = text.lines()
+        let rows: u64 = 0
+        for line in lines {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let f = line.split("|")
+            let dx = parse_f64(f[1])
+            let dy = parse_f64(f[2])
+            let ms = parse_f64(f[3])
+            let got = is_click(dx, dy, ms)
+            let want = f[4] == "1"
+            assert got == want
+            rows += 1
+        }
+        assert rows == 187
+    }
+}
+
+test "declutter disjoint items are all accepted in priority, y, x order" {
+    let items = [
+        RectItem.new(10, geom.Rect.new(200.0, 100.0, 20.0, 10.0), 1),
+        RectItem.new(20, geom.Rect.new(50.0, 100.0, 20.0, 10.0), 4),
+        RectItem.new(30, geom.Rect.new(50.0, 50.0, 20.0, 10.0), 4),
+        RectItem.new(40, geom.Rect.new(10.0, 10.0, 20.0, 10.0), 3)
+    ]
+    let obstacles = Vec.new<geom.Rect>()
+    let got = declutter(items, obstacles.view_of(), 0.0)
+    let want: [u64; 4] = [30, 20, 40, 10]
+    assert same_ids(got.view_of(), want)
+}
+
+test "declutter higher priority wins overlap and obstacles block any priority" {
+    let items = [
+        RectItem.new(1, geom.Rect.new(0.0, 0.0, 20.0, 20.0), 1),
+        RectItem.new(2, geom.Rect.new(5.0, 5.0, 20.0, 20.0), 5)
+    ]
+    let obstacles = Vec.new<geom.Rect>()
+    let overlap = declutter(items, obstacles.view_of(), 0.0)
+    let want_overlap: [u64; 1] = [2]
+    assert same_ids(overlap.view_of(), want_overlap)
+
+    let blocked_items = [
+        RectItem.new(3, geom.Rect.new(5.0, 5.0, 10.0, 10.0), 5),
+        RectItem.new(4, geom.Rect.new(100.0, 100.0, 10.0, 10.0), 1)
+    ]
+    let blocked_obstacles = [geom.Rect.new(0.0, 0.0, 30.0, 30.0)]
+    let kept = declutter(blocked_items, blocked_obstacles, 0.0)
+    let want_kept: [u64; 1] = [4]
+    assert same_ids(kept.view_of(), want_kept)
+}
+
+test "declutter pad threshold uses strict reference inequalities" {
+    let items = [
+        RectItem.new(1, geom.Rect.new(0.0, 0.0, 10.0, 10.0), 1),
+        RectItem.new(2, geom.Rect.new(15.0, 0.0, 10.0, 10.0), 1)
+    ]
+    let obstacles = Vec.new<geom.Rect>()
+    let no_collide = declutter(items, obstacles.view_of(), 4.75)
+    let want_both: [u64; 2] = [1, 2]
+    assert same_ids(no_collide.view_of(), want_both)
+    let exact = declutter(items, obstacles.view_of(), 5.0)
+    assert same_ids(exact.view_of(), want_both)
+    let collide = declutter(items, obstacles.view_of(), 5.25)
+    let want_first: [u64; 1] = [1]
+    assert same_ids(collide.view_of(), want_first)
+}
+
+test "hit_box ranks by priority, later input on ties, closed edges" {
+    let items = [
+        RectItem.new(1, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 2),
+        RectItem.new(2, geom.Rect.new(10.0, 10.0, 20.0, 20.0), 5),
+        RectItem.new(3, geom.Rect.new(5.0, 5.0, 10.0, 10.0), 5),
+        RectItem.new(4, geom.Rect.new(12.0, 12.0, 5.0, 5.0), 1)
+    ]
+    let tie = hit_box(items, 12.0, 12.0)
+    if tie is .Some(id) { assert id == 3 } else { assert false }
+    let high = hit_box(items, 25.0, 25.0)
+    if high is .Some(id) { assert id == 2 } else { assert false }
+    let edge = hit_box(items, 0.0, 0.0)
+    if edge is .Some(id) { assert id == 1 } else { assert false }
+    assert hit_box(items, 200.0, 200.0).is_none()
+    let zero = [RectItem.new(9, geom.Rect.new(50.0, 50.0, 0.0, 0.0), 1)]
+    assert hit_box(zero, 50.0, 50.0) == .Some(9)
+    assert hit_box(zero, 50.1, 50.0).is_none()
+}
+
+test "pick_point boundary, priority score, margin, ties, radius zero, negatives" {
+    let boundary = [PointItem.new(1, 10.0, 10.0, 5.0, 1)]
+    assert pick_point(boundary, 13.0, 14.0) == .Some(1)
+    assert pick_point(boundary, 14.0, 14.0).is_none()
+
+    let priority = [
+        PointItem.new(1, 0.0, 0.0, 20.0, 3),
+        PointItem.new(2, 15.0, 0.0, 20.0, 4)
+    ]
+    assert pick_point(priority, 0.0, 0.0) == .Some(2)
+
+    let margin = [
+        PointItem.new(1, 5.0, 0.0, 10.0, 1),
+        PointItem.new(2, 0.0, 0.0, 10.0, 1)
+    ]
+    assert pick_point(margin, 0.0, 0.0) == .Some(2)
+
+    let tie = [
+        PointItem.new(1, 3.0, 0.0, 5.0, 2),
+        PointItem.new(2, -3.0, 0.0, 5.0, 2)
+    ]
+    assert pick_point(tie, 0.0, 0.0) == .Some(1)
+
+    let zero = [PointItem.new(7, 7.0, 7.0, 0.0, 1)]
+    assert pick_point(zero, 7.0, 7.0) == .Some(7)
+    assert pick_point(zero, 7.0, 7.1).is_none()
+
+    let negatives = [
+        PointItem.new(1, 0.0, 0.0, 10.0, -10),
+        PointItem.new(2, 0.0, 0.0, 10.0, -5)
+    ]
+    assert pick_point(negatives, 0.0, 0.0) == .Some(2)
+    assert pick_point(boundary, std.f64.NAN, 0.0).is_none()
+}
+
+test "is_click thresholds and non-finite inputs" {
+    assert is_click(0.0, 0.0, 0.0)
+    assert is_click(-0.0, 0.0, -0.0)
+    assert is_click(6.0, 0.0, 400.0)
+    assert is_click(0.0, -6.0, 400.0)
+    assert is_click(3.0, 4.0, 200.0)
+    assert !is_click(6.0001, 0.0, 200.0)
+    assert !is_click(0.0, 6.0001, 200.0)
+    assert is_click(4.0, 4.0, 200.0)
+    assert !is_click(4.5, 4.5, 200.0)
+    assert !is_click(0.0, 0.0, -0.0001)
+    assert !is_click(0.0, 0.0, 400.0001)
+    assert !is_click(0.0, 0.0, 401.0)
+    assert !is_click(std.f64.NAN, 0.0, 100.0)
+    assert !is_click(0.0, 0.0, std.f64.NAN)
+}
+
+test "readme example" {
+    let items = [
+        RectItem.new(1, geom.Rect.new(0.0, 0.0, 40.0, 20.0), 2),
+        RectItem.new(2, geom.Rect.new(10.0, 5.0, 40.0, 20.0), 5),
+        RectItem.new(3, geom.Rect.new(200.0, 0.0, 40.0, 20.0), 1)
+    ]
+    let obstacles = [geom.Rect.new(300.0, 0.0, 50.0, 50.0)]
+    let kept = declutter(items, obstacles, 2.0)
+    let want: [u64; 2] = [2, 3]
+    assert same_ids(kept.view_of(), want)
+    if hit_box(items, 12.0, 6.0) is .Some(id) {
+        assert id == 2
+    } else {
+        assert false
+    }
+    let targets = [
+        PointItem.new(10, 100.0, 100.0, 12.0, 3),
+        PointItem.new(11, 100.0, 100.0, 30.0, 1),
+        PointItem.new(12, 300.0, 300.0, 8.0, 4)
+    ]
+    assert pick_point(targets, 100.0, 100.0) == .Some(10)
+    assert pick_point(targets, 400.0, 400.0).is_none()
+    assert is_click(6.0, 0.0, 400.0) && !is_click(6.0, 0.0, 401.0)
+}

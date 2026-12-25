@@ -1,0 +1,197 @@
+/// Screen-space overlay hit-testing and label declutter: rect layout with an
+/// injected priority order, click hit tests for boxes and points, and a click
+/// versus drag test. Pure and total, with no services, failures, or panics.
+namespace overlay
+
+/// Maximum pointer travel, in the same units as the click deltas, for a press
+/// to count as a click (mirrors the reference `isClick` limit of 6).
+pub const MAX_CLICK_DISTANCE: f64 = 6.0
+
+/// Maximum press duration in milliseconds for a press to count as a click
+/// (mirrors the reference `isClick` limit of 400 ms).
+pub const MAX_CLICK_MS: f64 = 400.0
+
+/// Score scale giving priority its precedence over a point's radius/distance
+/// margin; mirrors the reference `pickAt` formula (`priority * 1e6 + r - d`).
+priv const PICK_PRIORITY_SCALE: f64 = 1_000_000.0
+
+/// A screen-space rectangle with a stable identifier and a caller-supplied
+/// priority. Higher `priority` wins; `rect` is a `geom.Rect` whose `x`/`y` is
+/// the rectangle's minimum corner (convert a centred anchor with
+/// `Rect.new(cx - w / 2, cy - h / 2, w, h)` before calling).
+@derive(Copy)
+pub struct RectItem {
+    /// Stable identifier returned when this item is kept or hit.
+    pub id: u64
+    /// The item's axis-aligned rectangle in `geom.Rect` (minimum-corner) form.
+    pub rect: geom.Rect
+    /// Caller-supplied rank; larger values win collisions and hit ties.
+    pub priority: i32
+}
+
+/// Builds a `RectItem` from an id, a rectangle, and a priority. Never fails.
+pub fn RectItem.new(id: u64, rect: geom.Rect, priority: i32) -> RectItem {
+    RectItem { id: id, rect: rect, priority: priority }
+}
+
+/// A screen-space point target with a drawn radius and a caller-supplied
+/// priority. A click within `radius` (inclusive) is a candidate;
+/// `priority` ranks candidates.
+@derive(Copy)
+pub struct PointItem {
+    /// Stable identifier returned when this point is picked.
+    pub id: u64
+    /// Centre X coordinate in the caller's screen units.
+    pub x: f64
+    /// Centre Y coordinate in the caller's screen units.
+    pub y: f64
+    /// Drawn hit radius; distance equal to `radius` is inside the target.
+    pub radius: f64
+    /// Caller-supplied rank; larger values win.
+    pub priority: i32
+}
+
+/// Builds a `PointItem` from its id, centre, radius, and priority. Never fails.
+pub fn PointItem.new(id: u64, x: f64, y: f64, radius: f64, priority: i32) -> PointItem {
+    PointItem { id: id, x: x, y: y, radius: radius, priority: priority }
+}
+
+/// Greedy label declutter mirroring the reference `declutter` semantics:
+/// order items by priority (larger first), then rectangle centre `y`
+/// ascending, then centre `x` ascending, then input order; walk that order
+/// and keep an item only when its rectangle intersects (with `pad`) neither
+/// any obstacle nor any previously kept rectangle. Returns the ids of kept
+/// items in placement order (not input order). Dropped items include those
+/// blocked by an obstacle regardless of priority.
+///
+/// Intersection mirrors the reference `intersects(a, b, pad)` exactly:
+/// `a` and `b` collide when `a.x < b.right + pad`, `b.x < a.right + pad`,
+/// `a.y < b.bottom + pad`, and `b.y < a.bottom + pad`. Note this padding is
+/// a one-sided gap tolerance on the right/bottom edges of each rectangle (not
+/// a symmetric per-side expansion), edges touching at exactly the threshold
+/// do not collide (strict `<`), and `pad` may be zero or negative. Finite
+/// coordinates are assumed for ordering; non-finite values follow plain
+/// IEEE comparisons without trapping.
+pub fn declutter(items: [RectItem], obstacles: [geom.Rect], pad: f64) -> Vec<u64> {
+    let n = items.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    // Stable insertion sort; every tie resolves to earlier input order.
+    let i: u64 = 1
+    while i < n {
+        let key: u64 = order[i]
+        let j: u64 = i
+        while j > 0 && comes_before(items, key, order[j - 1]) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+        i += 1
+    }
+    let kept = Vec.new<geom.Rect>()
+    let out = Vec.new<u64>()
+    for idx in order {
+        let it = items[idx]
+        let r = it.rect
+        if hits_obstacle(r, obstacles, pad) { continue }
+        if hits_kept(r, kept.view_of(), pad) { continue }
+        kept.push(r)
+        out.push(it.id)
+    }
+    out
+}
+
+/// Returns the id of the topmost rectangle item containing `(x, y)`, using the
+/// closed `geom.Rect.contains` test (edges and zero-extent rectangles count).
+/// Higher `priority` wins; equal priorities resolve to the later item in
+/// input order (the rectangle stacked on top). Returns `.None` if no item
+/// contains the point.
+pub fn hit_box(items: [RectItem], x: f64, y: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_priority: i32 = 0
+    let has = false
+    for it in items {
+        if !it.rect.contains(x, y) { continue }
+        if !has || it.priority >= best_priority {
+            best = .Some(it.id)
+            best_priority = it.priority
+            has = true
+        }
+    }
+    best
+}
+
+/// Returns the id picked at `(x, y)`, mirroring the reference `pickAt` score:
+/// every point with `hypot(px - x, py - y) <= radius` is a candidate, scored
+/// `priority * 1e6 + (radius - distance)`; the strictly highest score wins and
+/// exact ties keep the earlier input item. Because the score is additive,
+/// radii or distances spanning more than 1e6 units can outweigh one priority
+/// step (documented limitation); within ordinary screen ranges higher
+/// priority wins. Returns `.None` when no candidate contains the point.
+pub fn pick_point(items: [PointItem], x: f64, y: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score = std.f64.NEG_INFINITY
+    for it in items {
+        let d = std.f64.hypot(it.x - x, it.y - y)
+        if d > it.radius { continue }
+        let score = it.priority.to_f64() * PICK_PRIORITY_SCALE + (it.radius - d)
+        if score > best_score {
+            best_score = score
+            best = .Some(it.id)
+        }
+    }
+    best
+}
+
+/// True when a press of `(dx, dy)` travel and `ms` duration counts as a click,
+/// mirroring the reference `isClick`: Euclidean distance at most
+/// `MAX_CLICK_DISTANCE` (6) and the duration within `0..=MAX_CLICK_MS`
+/// (0 through 400 ms inclusive). NaN inputs compare false; negative travel is
+/// treated by distance only.
+pub fn is_click(dx: f64, dy: f64, ms: f64) -> bool {
+    std.f64.hypot(dx, dy) <= MAX_CLICK_DISTANCE && ms >= 0.0 && ms <= MAX_CLICK_MS
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// True when `items[ia]` sorts before `items[ib]`: higher priority, lower
+/// rectangle centre y, lower rectangle centre x, then earlier input index.
+priv fn comes_before(items: [RectItem], ia: u64, ib: u64) -> bool {
+    let a = items[ia]
+    let b = items[ib]
+    if a.priority != b.priority { return a.priority > b.priority }
+    let ay = a.rect.y + a.rect.h / 2.0
+    let by = b.rect.y + b.rect.h / 2.0
+    if ay > by { return false }
+    if ay < by { return true }
+    let ax = a.rect.x + a.rect.w / 2.0
+    let bx = b.rect.x + b.rect.w / 2.0
+    if ax > bx { return false }
+    if ax < bx { return true }
+    ia < ib
+}
+
+/// Exact reference intersection with a right/bottom gap tolerance: two
+/// rectangles overlap when each begins before the other's far edge plus pad.
+priv fn intersects_pad(a: geom.Rect, b: geom.Rect, pad: f64) -> bool {
+    a.x < b.x + b.w + pad
+        && b.x < a.x + a.w + pad
+        && a.y < b.y + b.h + pad
+        && b.y < a.y + a.h + pad
+}
+
+priv fn hits_obstacle(r: geom.Rect, obstacles: [geom.Rect], pad: f64) -> bool {
+    for obstacle in obstacles {
+        if intersects_pad(r, obstacle, pad) { return true }
+    }
+    false
+}
+
+priv fn hits_kept(r: geom.Rect, kept: [geom.Rect], pad: f64) -> bool {
+    for other in kept {
+        if intersects_pad(r, other, pad) { return true }
+    }
+    false
+}
